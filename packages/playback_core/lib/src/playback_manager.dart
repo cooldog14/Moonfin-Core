@@ -16,17 +16,11 @@ import 'track_ordinal_mapper.dart';
 /// A resolved next queue item handed to a [GaplessQueueBackend]. Kept so the
 /// manager can tell whether the backend's natural advance still matches the
 /// queue, and to move the session and reporting without re-resolving.
-class _GaplessPrepared {
-  const _GaplessPrepared({
-    required this.fromItem,
-    required this.item,
-    required this.resolution,
-  });
-
-  final dynamic fromItem;
-  final dynamic item;
-  final StreamResolutionResult resolution;
-}
+typedef _GaplessPrepared = ({
+  dynamic fromItem,
+  dynamic item,
+  StreamResolutionResult resolution,
+});
 
 class _ProgressGeneration {
   _ProgressGeneration({
@@ -1820,11 +1814,9 @@ class PlaybackManager implements AudioOwnable {
   }
 
   String? _itemTypeName(dynamic item) {
-    if (item is Map) {
-      return item['Type']?.toString() ?? item['type']?.toString();
-    }
     try {
-      return item.type?.toString();
+      final map = item is Map ? item : (item as dynamic).rawData as Map?;
+      return map?['Type']?.toString();
     } catch (_) {
       return null;
     }
@@ -1971,22 +1963,25 @@ class PlaybackManager implements AudioOwnable {
       autoPlay: true,
       audioLike: true,
     );
+    // Register before enqueueing: the track can finish and mpv can advance
+    // while the add is still in flight, and that event must find this item.
+    final prepared = (fromItem: current, item: next, resolution: resolution);
+    _gaplessNext = prepared;
     try {
       await gapless.enqueueGaplessNext(payload);
     } catch (_) {
+      if (identical(_gaplessNext, prepared)) _gaplessNext = null;
       return;
     }
     if (sessionToken != _playbackSessionToken ||
         !identical(queueService.currentItem, current) ||
         !identical(_nextGaplessQueueItem(), next)) {
-      await gapless.clearGaplessNext();
+      if (identical(_gaplessNext, prepared)) {
+        _gaplessNext = null;
+        await gapless.clearGaplessNext();
+      }
       return;
     }
-    _gaplessNext = _GaplessPrepared(
-      fromItem: current,
-      item: next,
-      resolution: resolution,
-    );
   }
 
   void _onGaplessAdvance() {
@@ -2087,26 +2082,53 @@ class PlaybackManager implements AudioOwnable {
       _lastPlayerErrorKind = null;
       _viewerPaused = false;
 
-      _startProgressTimer();
-      _service?.onPlaybackStart(
+      _publishReadyPlayback(
         item,
         resolution,
+        sessionToken,
         audioStreamIndex: _audioStreamIndex,
         subtitleStreamIndex: _subtitleStreamIndex,
-      );
-      _setBringupState(
-        PlaybackBringupState(
-          phase: PlaybackBringupPhase.ready,
-          sessionToken: sessionToken,
-          itemId: _traceItemId(item),
-          backend: _traceBackendName(_backend!),
-          playMethod: resolution.playMethod.name,
-        ),
       );
       unawaited(_prepareGaplessNext(sessionToken));
     } finally {
       _applyingGaplessAdvance = false;
     }
+  }
+
+  /// The ready handoff shared by a fresh open and a gapless advance: start the
+  /// session's progress reporting and tell the server and UI this item plays.
+  void _publishReadyPlayback(
+    dynamic item,
+    StreamResolutionResult resolution,
+    int sessionToken, {
+    int? positionTicks,
+    int? audioStreamIndex,
+    int? subtitleStreamIndex,
+  }) {
+    _service?.onPlaybackStart(
+      item,
+      resolution,
+      positionTicks: positionTicks,
+      audioStreamIndex: audioStreamIndex,
+      subtitleStreamIndex: subtitleStreamIndex,
+    );
+    // Live TV played directly from the upstream URL no longer needs the
+    // server's live-stream session; close it so only the client's connection
+    // remains (providers often cap connections). Safe: the played URL is the
+    // upstream, not the server, and gapless never applies to live.
+    if (resolution.playMethod == StreamPlayMethod.directPlay) {
+      _closeLiveStreamOnce(resolution);
+    }
+    _startProgressTimer();
+    _setBringupState(
+      PlaybackBringupState(
+        phase: PlaybackBringupPhase.ready,
+        sessionToken: sessionToken,
+        itemId: _traceItemId(item),
+        backend: _traceBackendName(_backend!),
+        playMethod: resolution.playMethod.name,
+      ),
+    );
   }
 
   /// Which branch of [_onTrackCompleted] ran, and the state it decided on.
@@ -4595,32 +4617,13 @@ class PlaybackManager implements AudioOwnable {
       }
     }
 
-    _service?.onPlaybackStart(
+    _publishReadyPlayback(
       item,
       resolution,
+      sessionToken,
       positionTicks: startTicks,
       audioStreamIndex: _audioStreamIndex,
       subtitleStreamIndex: _subtitleStreamIndex,
-    );
-
-    // Live TV played directly from the upstream URL no longer needs the server's
-    // live-stream session; close it so only the client's connection remains
-    // (providers often cap connections). Safe: the played URL is the upstream,
-    // not the server, and directPlay+liveStreamId only happens via the live
-    // upstream branch.
-    if (resolution.playMethod == StreamPlayMethod.directPlay) {
-      _closeLiveStreamOnce(resolution);
-    }
-
-    _startProgressTimer();
-    _setBringupState(
-      PlaybackBringupState(
-        phase: PlaybackBringupPhase.ready,
-        sessionToken: sessionToken,
-        itemId: itemId,
-        backend: _traceBackendName(_backend),
-        playMethod: resolution.playMethod.name,
-      ),
     );
     // `autoPlay` is the manager's own intent, so it decides arming here
     // rather than the backend's (possibly stale) playWhenReady. The frame-seen
@@ -4683,12 +4686,17 @@ class PlaybackManager implements AudioOwnable {
     generation
       ..reporting = true
       ..reportPending = false;
+    // JellyFiesta's prefetcher only consumes music queues; sending a season's
+    // episode list on every progress tick is waste for every other item.
+    final reportQueue = _isGaplessMusicItem(generation.item);
     final queueIds = <String>[];
-    for (final item in queueService.items) {
-      try {
-        final id = MediaStreamResolver.extractItemId(item);
-        if (id.isNotEmpty) queueIds.add(id);
-      } catch (_) {}
+    if (reportQueue) {
+      for (final item in queueService.items) {
+        try {
+          final id = MediaStreamResolver.extractItemId(item);
+          if (id.isNotEmpty) queueIds.add(id);
+        } catch (_) {}
+      }
     }
     try {
       unawaited(
@@ -4708,11 +4716,13 @@ class PlaybackManager implements AudioOwnable {
               volumeLevel: _volume.clamp(0, 100).round(),
               isMuted: _isMuted,
               nowPlayingQueue: queueIds.isEmpty ? null : queueIds,
-              repeatMode: switch (queueService.repeatMode) {
-                RepeatMode.none => 'RepeatNone',
-                RepeatMode.repeatAll => 'RepeatAll',
-                RepeatMode.repeatOne => 'RepeatOne',
-              },
+              repeatMode: reportQueue
+                  ? switch (queueService.repeatMode) {
+                      RepeatMode.none => 'RepeatNone',
+                      RepeatMode.repeatAll => 'RepeatAll',
+                      RepeatMode.repeatOne => 'RepeatOne',
+                    }
+                  : null,
             )
             .then<void>(
               (_) => _progressSettled(generation),

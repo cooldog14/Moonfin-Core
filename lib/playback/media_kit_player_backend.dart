@@ -226,6 +226,8 @@ class MediaKitPlayerBackend extends PlayerBackend
   final _gaplessAdvanceController = StreamController<void>.broadcast();
   StreamSubscription<Playlist>? _gaplessPlaylistSub;
   bool _gaplessNextQueued = false;
+  String? _gaplessQueuedUrl;
+  Future<void>? _gaplessAddFuture;
   int _lastGaplessPlaylistIndex = 0;
   late final MpvLetterboxCropper _letterboxCropper;
   late final _MediaKitLetterboxHost _letterboxHost;
@@ -1101,14 +1103,27 @@ class MediaKitPlayerBackend extends PlayerBackend
       await _nativeSetProperty(native, 'prefetch-playlist', 'yes');
     }
     _gaplessNextQueued = true;
+    _gaplessQueuedUrl = url;
+    final generation = _playbackGeneration;
+    // media_kit keeps httpHeaders on the Media and applies them to the file
+    // mpv actually loads, so a Jellyfin/Emby stream with auth headers keeps
+    // them on the preloaded item too.
+    final add = _player.add(mediaForPayload(url, payload));
+    _gaplessAddFuture = add;
     try {
-      // media_kit keeps httpHeaders on the Media and applies them to the file
-      // mpv actually loads, so a Jellyfin/Emby stream with auth headers keeps
-      // them on the preloaded item too.
-      await _player.add(mediaForPayload(url, payload));
+      await add;
     } catch (_) {
+      if (identical(_gaplessAddFuture, add)) _gaplessAddFuture = null;
       _gaplessNextQueued = false;
+      _gaplessQueuedUrl = null;
       rethrow;
+    }
+    if (identical(_gaplessAddFuture, add)) _gaplessAddFuture = null;
+    // A play or stop started while the append was in flight; its playlist is
+    // not this one, so drop the stale entry.
+    if (generation != _playbackGeneration) {
+      _gaplessNextQueued = false;
+      await _removeGaplessUrl(url);
     }
   }
 
@@ -1116,12 +1131,28 @@ class MediaKitPlayerBackend extends PlayerBackend
   Future<void> clearGaplessNext() async {
     if (!_gaplessNextQueued) return;
     _gaplessNextQueued = false;
+    final url = _gaplessQueuedUrl;
+    _gaplessQueuedUrl = null;
+    final pendingAdd = _gaplessAddFuture;
+    if (pendingAdd != null) {
+      try {
+        await pendingAdd;
+      } catch (_) {
+        return;
+      }
+    }
+    if (url != null) await _removeGaplessUrl(url);
+  }
+
+  Future<void> _removeGaplessUrl(String url) async {
     if (!supportsGaplessQueue) return;
     try {
       final playlist = _player.state.playlist;
       final removeIndex = playlist.medias.length - 1;
       // Already playing the queued item: the manager owns that transition.
-      if (removeIndex > playlist.index && removeIndex >= 0) {
+      if (removeIndex > playlist.index &&
+          removeIndex >= 0 &&
+          playlist.medias[removeIndex].uri == url) {
         await _player.remove(removeIndex);
       }
     } catch (_) {}
@@ -1269,6 +1300,7 @@ class MediaKitPlayerBackend extends PlayerBackend
     // A fresh open replaces mpv's playlist, so anything queued for the previous
     // session is gone with it.
     _gaplessNextQueued = false;
+    _gaplessQueuedUrl = null;
     _lastGaplessPlaylistIndex = 0;
     final openPaused = !autoPlay || startPosition > Duration.zero;
     if (gateLiveVideo) {
@@ -2993,6 +3025,7 @@ class MediaKitPlayerBackend extends PlayerBackend
   Future<void> stop() async {
     ++_playbackGeneration;
     _gaplessNextQueued = false;
+    _gaplessQueuedUrl = null;
     _lastGaplessPlaylistIndex = 0;
     _resetSubtitleState();
     _setSelectedExternalSubtitle(null);

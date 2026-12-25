@@ -10,6 +10,7 @@ class _GaplessBackend extends Fake
   final completions = StreamController<bool>.broadcast(sync: true);
   final playedUrls = <String>[];
   final queuedUrls = <String>[];
+  Completer<void>? enqueueGate;
   int clearCalls = 0;
 
   @override
@@ -21,6 +22,7 @@ class _GaplessBackend extends Fake
   @override
   Future<void> enqueueGaplessNext(dynamic mediaPayload) async {
     queuedUrls.add((mediaPayload as Map)['url'].toString());
+    await enqueueGate?.future;
   }
 
   @override
@@ -271,6 +273,7 @@ void main() {
   var disposed = false;
 
   PlaybackManager setup() {
+    disposed = false;
     backend = _GaplessBackend();
     service = _RecordingService();
     return PlaybackManager()
@@ -333,6 +336,23 @@ void main() {
     expect(manager.state.duration, _trackLength);
   });
 
+  test('an advance during a pending enqueue still moves the queue', () async {
+    manager = setup();
+    backend.enqueueGate = Completer<void>();
+    await manager.playItems([_track('a'), _track('b')]);
+    await _flush();
+    expect(backend.queuedUrls, ['https://example.test/b.flac']);
+
+    backend.advances.add(null);
+    await _flush();
+    expect(manager.queueService.currentIndex, 1);
+    expect(service.started, ['a', 'b']);
+
+    backend.enqueueGate!.complete();
+    await _flush();
+    expect(manager.queueService.currentIndex, 1);
+  });
+
   test('an end-of-file event on the queued track does not reopen it', () async {
     manager = setup();
     await manager.playItems([_track('a'), _track('b')]);
@@ -358,6 +378,46 @@ void main() {
     manager.queueService.removeAt(1);
     await _flush();
     expect(backend.clearCalls, 1);
+  });
+
+  testWidgets('unanswered end-of-file falls back to normal auto-next', (
+    tester,
+  ) async {
+    manager = setup();
+    await manager.playItems([_track('a'), _track('b')]);
+    await tester.pump();
+    expect(backend.queuedUrls, hasLength(1));
+
+    backend.completions.add(true);
+    await tester.pump();
+    expect(backend.playedUrls, ['https://example.test/a.flac']);
+
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump();
+    await tester.pump();
+    expect(manager.queueService.currentIndex, 1);
+    expect(backend.playedUrls, [
+      'https://example.test/a.flac',
+      'https://example.test/b.flac',
+    ]);
+    disposed = true;
+    manager.dispose();
+  });
+
+  testWidgets('video progress omits the music queue and repeat mode', (
+    tester,
+  ) async {
+    manager = setup();
+    await manager.playItems([
+      _track('episode', type: 'Episode'),
+      _track('next', type: 'Episode'),
+    ]);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pump();
+    expect(service.progressQueues.last, isNull);
+    expect(service.progressRepeats.last, isNull);
+    disposed = true;
+    manager.dispose();
   });
 
   testWidgets('progress reports the queue ids and repeat mode', (tester) async {
