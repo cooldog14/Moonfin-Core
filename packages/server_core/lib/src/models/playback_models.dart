@@ -240,6 +240,8 @@ class PlaybackProgressReport {
   final bool isPaused;
   final bool isMuted;
   final int? volumeLevel;
+  final List<String>? nowPlayingQueue;
+  final String? repeatMode;
 
   const PlaybackProgressReport({
     required this.itemId,
@@ -252,6 +254,8 @@ class PlaybackProgressReport {
     this.isPaused = false,
     this.isMuted = false,
     this.volumeLevel,
+    this.nowPlayingQueue,
+    this.repeatMode,
   });
 
   Map<String, dynamic> toJson() => {
@@ -265,6 +269,11 @@ class PlaybackProgressReport {
         'IsPaused': isPaused,
         'IsMuted': isMuted,
         if (volumeLevel != null) 'VolumeLevel': volumeLevel,
+        if (nowPlayingQueue != null && nowPlayingQueue!.isNotEmpty)
+          'NowPlayingQueue': [
+            for (final id in nowPlayingQueue!) {'Id': id},
+          ],
+        if (repeatMode != null) 'RepeatMode': repeatMode,
       };
 }
 

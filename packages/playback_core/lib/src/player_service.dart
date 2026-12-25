@@ -18,6 +18,12 @@ abstract class PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    /// Queue ids in display order, current item included. Servers that use it
+    /// (JellyFiesta's next-track prefetcher) can warm the successor before the
+    /// track ends. Null keeps servers that do not care on the old payload.
+    List<String>? nowPlayingQueue,
+    /// Wire name (`RepeatNone`, `RepeatAll`, `RepeatOne`).
+    String? repeatMode,
   });
 
   /// Reports the stop and, when [releaseLiveStream] is set, closes the

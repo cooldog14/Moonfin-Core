@@ -91,6 +91,8 @@ class LocalAwarePlayerService implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) async {
     if (!resolution.isLocalMedia) {
       return _inner.onPlaybackProgress(
@@ -102,6 +104,8 @@ class LocalAwarePlayerService implements PlayerService {
         subtitleStreamIndex: subtitleStreamIndex,
         volumeLevel: volumeLevel,
         isMuted: isMuted,
+        nowPlayingQueue: nowPlayingQueue,
+        repeatMode: repeatMode,
       );
     }
     await _recordLocal(mediaItem, position.inMicroseconds * 10);
@@ -115,6 +119,8 @@ class LocalAwarePlayerService implements PlayerService {
         subtitleStreamIndex: subtitleStreamIndex,
         volumeLevel: volumeLevel,
         isMuted: isMuted,
+        nowPlayingQueue: nowPlayingQueue,
+        repeatMode: repeatMode,
       ),
     );
   }

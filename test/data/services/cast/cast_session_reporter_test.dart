@@ -26,6 +26,8 @@ class _Service extends PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) async {
     onProgress?.call(resolution);
     calls.add(

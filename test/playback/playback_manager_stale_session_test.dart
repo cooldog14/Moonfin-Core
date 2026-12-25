@@ -270,6 +270,8 @@ class _TestService implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) {
     reportedVolumes.add((volumeLevel, isMuted));
     if (!stallProgress) {

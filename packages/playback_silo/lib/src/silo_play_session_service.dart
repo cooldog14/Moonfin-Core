@@ -83,6 +83,8 @@ class SiloPlaySessionService implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) async {
     final api = _api;
     final session = _live(resolution);

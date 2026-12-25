@@ -30,7 +30,16 @@ class SearchRepository {
     final response = await _client.itemsApi.getItems(
       searchTerm: trimmed,
       parentId: parentId,
-      includeItemTypes: const ['Movie', 'Series', 'Person'],
+      // Music types let JellyFiesta's server-side discovery add remote album,
+      // artist and track suggestions while the viewer is still typing.
+      includeItemTypes: const [
+        'Movie',
+        'Series',
+        'Person',
+        'MusicAlbum',
+        'MusicArtist',
+        'Audio',
+      ],
       // Dropping blocked titles costs suggestion slots, so ask for more of
       // them when anything is blocked.
       limit: filter.isActive ? limit * 4 : limit,

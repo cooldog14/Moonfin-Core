@@ -132,6 +132,8 @@ class PlexPlaySessionService implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) => _client.playbackApi.reportPlaybackProgress(
     _report(
       mediaItem,

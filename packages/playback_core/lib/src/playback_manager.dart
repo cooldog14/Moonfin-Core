@@ -13,6 +13,21 @@ import 'stream_replanner.dart';
 import 'stream_resolution_result.dart';
 import 'track_ordinal_mapper.dart';
 
+/// A resolved next queue item handed to a [GaplessQueueBackend]. Kept so the
+/// manager can tell whether the backend's natural advance still matches the
+/// queue, and to move the session and reporting without re-resolving.
+class _GaplessPrepared {
+  const _GaplessPrepared({
+    required this.fromItem,
+    required this.item,
+    required this.resolution,
+  });
+
+  final dynamic fromItem;
+  final dynamic item;
+  final StreamResolutionResult resolution;
+}
+
 class _ProgressGeneration {
   _ProgressGeneration({
     required this.item,
@@ -138,6 +153,12 @@ List<Map<String, dynamic>> deinterlaceCodecProfiles() => [
 ];
 
 class PlaybackManager implements AudioOwnable {
+  PlaybackManager() {
+    _queueChangedSub = queueService.queueChangedStream.listen(
+      (_) => _onQueueChangedForGapless(),
+    );
+  }
+
   static const _mediaReadyPollInterval = Duration(milliseconds: 100);
   static const _defaultMediaReadyTimeout = Duration(seconds: 60);
   static const _onlineStartupReadyTimeout = Duration(seconds: 15);
@@ -200,6 +221,10 @@ class PlaybackManager implements AudioOwnable {
   final PlayerState state = PlayerState();
   final Set<PlayerBackend> _retainedBackends = <PlayerBackend>{};
   final List<StreamSubscription> _streamSubs = [];
+  StreamSubscription<void>? _queueChangedSub;
+  _GaplessPrepared? _gaplessNext;
+  bool _applyingGaplessAdvance = false;
+  Timer? _gaplessFallbackTimer;
   Timer? _progressTimer;
   _ProgressGeneration? _progressGeneration;
   StreamResolutionResult? _currentResolution;
@@ -1607,6 +1632,16 @@ class PlaybackManager implements AudioOwnable {
       backend.completedStream.listen(_onTrackCompleted),
     ]);
 
+    if (backend is GaplessQueueBackend) {
+      final gapless = backend as GaplessQueueBackend;
+      _streamSubs.add(
+        gapless.gaplessAdvanceStream.listen(
+          (_) => _onGaplessAdvance(),
+          onError: (_) {},
+        ),
+      );
+    }
+
     final errorStream = backend.errorStream;
     if (errorStream != null) {
       _streamSubs.add(
@@ -1703,6 +1738,17 @@ class PlaybackManager implements AudioOwnable {
       onAudioTrackChanged?.call(itemId, null);
     }
 
+    // The backend has the next track queued for a gapless transition. Some
+    // engines still report end-of-file for the outgoing item; advancing here
+    // would stop the player and reopen, which is exactly what gapless avoids.
+    if (_gaplessNext != null &&
+        !_applyingGaplessAdvance &&
+        _backend is GaplessQueueBackend) {
+      _logCompletion('gapless-queued');
+      _scheduleGaplessCompletionFallback();
+      return;
+    }
+
     if (_waitingForMedia ||
         _isAutoNexting ||
         _isManualNexting ||
@@ -1773,7 +1819,308 @@ class PlaybackManager implements AudioOwnable {
     _autoNext().whenComplete(() => _isAutoNexting = false);
   }
 
+  String? _itemTypeName(dynamic item) {
+    if (item is Map) {
+      return item['Type']?.toString() ?? item['type']?.toString();
+    }
+    try {
+      return item.type?.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? _itemServerId(dynamic item) {
+    if (item is Map) {
+      return item['serverId']?.toString() ?? item['ServerId']?.toString();
+    }
+    try {
+      return item.serverId?.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Only plain music tracks get the gapless queue. Audiobooks share the audio
+  // player but chapter transitions and resume reporting are their own thing.
+  bool _isGaplessMusicItem(dynamic item) =>
+      _itemTypeName(item)?.trim().toLowerCase() == 'audio';
+
+  dynamic _nextGaplessQueueItem() {
+    if (!autoAdvanceEnabled || suppressAutoNext) return null;
+    if (queueService.repeatMode == RepeatMode.repeatOne) return null;
+    final items = queueService.items;
+    final index = queueService.currentIndex;
+    if (index < 0 || index >= items.length) return null;
+    if (index < items.length - 1) return items[index + 1];
+    if (queueService.repeatMode == RepeatMode.repeatAll && items.isNotEmpty) {
+      return items.first;
+    }
+    return null;
+  }
+
+  bool _canPrepareGapless() {
+    if (_isOfflinePlayback || _currentItemIsLive) return false;
+    final backend = _backend;
+    if (backend is! GaplessQueueBackend) return false;
+    if (!(backend as GaplessQueueBackend).supportsGaplessQueue) return false;
+    final item = queueService.currentItem;
+    final resolution = _currentResolution ?? _lastPlaybackResolution;
+    if (item == null || resolution == null) return false;
+    if (!_isGaplessMusicItem(item)) return false;
+    if (resolution.mediaType.trim().toLowerCase() != 'audio') return false;
+    if (resolution.playMethod != StreamPlayMethod.directPlay) return false;
+    if (resolution.isLocalMedia ||
+        resolution.liveStreamId != null ||
+        resolution.hybridAudioUrl != null) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _discardPreparedGapless({bool clearBackend = true}) async {
+    final hadPrepared = _gaplessNext != null;
+    _gaplessNext = null;
+    _gaplessFallbackTimer?.cancel();
+    _gaplessFallbackTimer = null;
+    if (!hadPrepared || !clearBackend) return;
+    final backend = _backend;
+    if (backend is GaplessQueueBackend) {
+      try {
+        await (backend as GaplessQueueBackend).clearGaplessNext();
+      } catch (_) {}
+    }
+  }
+
+  void _onQueueChangedForGapless() {
+    if (_applyingGaplessAdvance) return;
+    final prepared = _gaplessNext;
+    if (prepared == null) return;
+    if (!identical(queueService.currentItem, prepared.fromItem) ||
+        !identical(_nextGaplessQueueItem(), prepared.item)) {
+      unawaited(_discardPreparedGapless());
+    }
+  }
+
+  /// Resolves the next music track while the current one plays and hands it to
+  /// a backend that can transition without stopping. A slow or failed resolve
+  /// just leaves the existing end-of-track advance in place.
+  Future<void> _prepareGaplessNext(int sessionToken) async {
+    if (sessionToken != _playbackSessionToken || !_canPrepareGapless()) return;
+    final current = queueService.currentItem;
+    final next = _nextGaplessQueueItem();
+    if (current == null || next == null || !_isGaplessMusicItem(next)) return;
+    final currentServer = _itemServerId(current);
+    final nextServer = _itemServerId(next);
+    if (currentServer != null &&
+        nextServer != null &&
+        currentServer != nextServer) {
+      return;
+    }
+
+    final existing = _gaplessNext;
+    if (existing != null) {
+      if (identical(existing.fromItem, current) &&
+          identical(existing.item, next)) {
+        return;
+      }
+      await _discardPreparedGapless();
+    }
+
+    final resolver = _resolver;
+    final backend = _backend;
+    if (resolver == null || backend is! GaplessQueueBackend) return;
+    final gapless = backend as GaplessQueueBackend;
+    if (!gapless.supportsGaplessQueue) return;
+    final profile = _backend!.getDeviceProfile();
+    stripVetoedAudioCodecs(profile, _vetoedAudioCodecs);
+
+    final StreamResolutionResult resolution;
+    try {
+      resolution = await resolver.resolve(
+        next,
+        deviceProfile: profile,
+        enableDirectPlay: true,
+        enableDirectStream: true,
+        enableTranscoding: true,
+      );
+    } catch (_) {
+      return;
+    }
+    if (sessionToken != _playbackSessionToken ||
+        !identical(queueService.currentItem, current) ||
+        !identical(_nextGaplessQueueItem(), next)) {
+      return;
+    }
+    if (resolution.playMethod != StreamPlayMethod.directPlay ||
+        resolution.mediaType.trim().toLowerCase() != 'audio' ||
+        resolution.isLocalMedia ||
+        resolution.liveStreamId != null ||
+        resolution.hybridAudioUrl != null) {
+      return;
+    }
+    final payload = _buildBackendMediaPayload(
+      url: resolution.streamUrl,
+      mediaStreams: resolution.mediaStreams,
+      container: resolution.container,
+      videoRangeType: resolution.videoRangeType,
+      mediaType: resolution.mediaType,
+      headers: resolution.requestHeaders,
+      normalizationGainDb: resolution.normalizationGainDb,
+      sourceBitrate: resolution.sourceBitrate,
+      autoPlay: true,
+      audioLike: true,
+    );
+    try {
+      await gapless.enqueueGaplessNext(payload);
+    } catch (_) {
+      return;
+    }
+    if (sessionToken != _playbackSessionToken ||
+        !identical(queueService.currentItem, current) ||
+        !identical(_nextGaplessQueueItem(), next)) {
+      await gapless.clearGaplessNext();
+      return;
+    }
+    _gaplessNext = _GaplessPrepared(
+      fromItem: current,
+      item: next,
+      resolution: resolution,
+    );
+  }
+
+  void _onGaplessAdvance() {
+    final prepared = _gaplessNext;
+    if (prepared == null || _applyingGaplessAdvance) return;
+    _gaplessNext = null;
+    _gaplessFallbackTimer?.cancel();
+    _gaplessFallbackTimer = null;
+    if (_waitingForMedia || _isAutoNexting || _isManualNexting ||
+        suppressAutoNext) {
+      return;
+    }
+    final expected = _nextGaplessQueueItem();
+    if (!identical(queueService.currentItem, prepared.fromItem) ||
+        expected == null ||
+        !identical(expected, prepared.item)) {
+      _isAutoNexting = true;
+      unawaited(_autoNext().whenComplete(() => _isAutoNexting = false));
+      return;
+    }
+    _applyingGaplessAdvance = true;
+    unawaited(_applyGaplessAdvance(prepared));
+  }
+
+  Future<void> _applyGaplessAdvance(_GaplessPrepared prepared) async {
+    try {
+      final previousItem = queueService.currentItem;
+      final previousResolution = _currentResolution;
+      if (previousItem == null || previousResolution == null) return;
+
+      final position = _itemKnownDuration > Duration.zero
+          ? _itemKnownDuration
+          : (state.position > _lastKnownPosition
+                ? state.position
+                : _lastKnownPosition);
+      _stopProgressTimer();
+      final generation = _progressGeneration;
+      if (generation != null) {
+        _retireProgressGeneration(generation, position);
+      }
+      if (generation != null &&
+          identical(generation.item, previousItem) &&
+          identical(generation.resolution, previousResolution)) {
+        _issuePlaybackStop(generation);
+      } else {
+        try {
+          _lastStopReport =
+              _service
+                  ?.onPlaybackStop(
+                    previousItem,
+                    previousResolution,
+                    position,
+                    releaseLiveStream: _claimLiveStreamRelease(
+                      previousResolution,
+                    ),
+                  )
+                  .catchError((_) {}) ??
+              Future<void>.value();
+        } catch (_) {}
+      }
+
+      final previousId = MediaStreamResolver.extractItemId(previousItem);
+      onSubtitleTrackChanged?.call(previousId, null);
+      onAudioTrackChanged?.call(previousId, null);
+
+      if (!queueService.next() ||
+          !identical(queueService.currentItem, prepared.item)) {
+        // The queue moved between the advance and this callback. Stop and let
+        // the normal path open whatever is actually current.
+        _isAutoNexting = true;
+        await _autoNext().whenComplete(() => _isAutoNexting = false);
+        return;
+      }
+
+      final item = prepared.item;
+      final resolution = prepared.resolution;
+      _itemEpoch++;
+      final sessionToken = ++_playbackSessionToken;
+      _currentResolution = resolution;
+      _lastPlaybackResolution = resolution;
+      _lastPlaybackItem = item;
+      _lastPlayedItem = item;
+      _ownedPlaySessionId = resolution.playSessionId;
+      _mediaSourceId = resolution.mediaSourceId;
+      _itemKnownDuration = _resolvedItemDuration(item, resolution.mediaSourceId);
+      _lastKnownPosition = Duration.zero;
+      state.setPosition(Duration.zero);
+      state.setDuration(_itemKnownDuration);
+      _audioStreamIndex = resolution.selectedAudioStreamIndex;
+      _subtitleStreamIndex = null;
+      _secondarySubtitleStreamIndex = null;
+      _secondarySubtitleDelaySeconds = 0;
+      _lastItemId = _traceItemId(item);
+      _playbackStartTime = clock();
+      _waitingForMedia = false;
+      _streamRecoveryInFlight = false;
+      _suppressNextGenericBackendError = false;
+      _lastPlayerErrorKind = null;
+      _viewerPaused = false;
+
+      _startProgressTimer();
+      _service?.onPlaybackStart(
+        item,
+        resolution,
+        audioStreamIndex: _audioStreamIndex,
+        subtitleStreamIndex: _subtitleStreamIndex,
+      );
+      _setBringupState(
+        PlaybackBringupState(
+          phase: PlaybackBringupPhase.ready,
+          sessionToken: sessionToken,
+          itemId: _traceItemId(item),
+          backend: _traceBackendName(_backend!),
+          playMethod: resolution.playMethod.name,
+        ),
+      );
+      unawaited(_prepareGaplessNext(sessionToken));
+    } finally {
+      _applyingGaplessAdvance = false;
+    }
+  }
+
   /// Which branch of [_onTrackCompleted] ran, and the state it decided on.
+  void _scheduleGaplessCompletionFallback() {
+    _gaplessFallbackTimer?.cancel();
+    _gaplessFallbackTimer = Timer(const Duration(seconds: 2), () {
+      _gaplessFallbackTimer = null;
+      if (_gaplessNext == null) return;
+      _gaplessNext = null;
+      _isAutoNexting = true;
+      unawaited(_autoNext().whenComplete(() => _isAutoNexting = false));
+    });
+  }
+
   void _logCompletion(String branch, {Duration? effectiveDuration}) {
     final logger = _diagnosticLogger;
     if (logger == null) return;
@@ -2979,6 +3326,7 @@ class PlaybackManager implements AudioOwnable {
 
   Future<void> _autoNext() async {
     if (await _maybeIntercept(TransportAction.next)) return;
+    await _discardPreparedGapless(clearBackend: false);
     _beginNewPlaybackSource('the queue advanced to another item');
     _requestReplacement(_queuedNextItem);
     _forgetMediaSource();
@@ -3272,6 +3620,7 @@ class PlaybackManager implements AudioOwnable {
   }) async {
     _deferredStartPosition = Duration.zero;
     _deferPlaybackToExternalPlayer = false;
+    await _discardPreparedGapless();
     // A channel started afresh -- a tune, or Retry on the card a spent budget
     // raised -- gets the whole budget back. A re-resolve reaches here too, and
     // that one is an attempt being spent, so it must not clear the count.
@@ -4284,6 +4633,7 @@ class PlaybackManager implements AudioOwnable {
       _viewerPaused = true;
       _endLiveStallWatch();
     }
+    unawaited(_prepareGaplessNext(sessionToken));
   }
 
   void _startProgressTimer() {
@@ -4333,6 +4683,13 @@ class PlaybackManager implements AudioOwnable {
     generation
       ..reporting = true
       ..reportPending = false;
+    final queueIds = <String>[];
+    for (final item in queueService.items) {
+      try {
+        final id = MediaStreamResolver.extractItemId(item);
+        if (id.isNotEmpty) queueIds.add(id);
+      } catch (_) {}
+    }
     try {
       unawaited(
         service
@@ -4350,6 +4707,12 @@ class PlaybackManager implements AudioOwnable {
               // full volume there.
               volumeLevel: _volume.clamp(0, 100).round(),
               isMuted: _isMuted,
+              nowPlayingQueue: queueIds.isEmpty ? null : queueIds,
+              repeatMode: switch (queueService.repeatMode) {
+                RepeatMode.none => 'RepeatNone',
+                RepeatMode.repeatAll => 'RepeatAll',
+                RepeatMode.repeatOne => 'RepeatOne',
+              },
             )
             .then<void>(
               (_) => _progressSettled(generation),
@@ -6046,6 +6409,9 @@ class PlaybackManager implements AudioOwnable {
       if (!preserveSubtitleDelay) _resetSubtitleDelaySession();
       _deferredStartPosition = Duration.zero;
       _deferPlaybackToExternalPlayer = false;
+      _gaplessNext = null;
+      _gaplessFallbackTimer?.cancel();
+      _gaplessFallbackTimer = null;
       _endLiveStallWatch();
       _playbackSessionToken++;
       _stopProgressTimer();
@@ -6173,6 +6539,8 @@ class PlaybackManager implements AudioOwnable {
     _cancelLiveRecoveryProven();
     _endLiveStallWatch();
     _stopProgressTimer();
+    _gaplessFallbackTimer?.cancel();
+    _queueChangedSub?.cancel();
     _disposeStreamSubs();
     _backendChangedController.close();
     _bringupStateController.close();

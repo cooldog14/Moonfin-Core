@@ -98,6 +98,32 @@ abstract interface class SavedAudioDelay {
   double get audioDelayBaseSeconds;
 }
 
+/// A backend that can hand the next item to its player ahead of time and let
+/// the pipeline move to it without a stop/reopen. That is what keeps an album
+/// gapless: stopping the player discards the queued samples, and reopening
+/// leaves the audible hole every music listener hears on a live album.
+///
+/// The manager resolves the next queue item and supplies its playback payload.
+/// [gaplessAdvanceStream] fires once the backend has actually moved to it, so
+/// the manager can move the queue and server session at the same moment.
+/// Backends that do not implement this keep the stop-and-open advance.
+abstract interface class GaplessQueueBackend {
+  /// False when the current engine has no playlist/gapless path (for example
+  /// the web player); the manager then skips preparing a next item.
+  bool get supportsGaplessQueue;
+
+  /// Fires after a natural advance onto the item passed to
+  /// [enqueueGaplessNext], never for a manual skip or a new open.
+  Stream<void> get gaplessAdvanceStream;
+
+  /// Appends [mediaPayload] (the shape [PlayerBackend.play] receives) after
+  /// the current item. A no-op when the backend can't queue.
+  Future<void> enqueueGaplessNext(dynamic mediaPayload);
+
+  /// Removes the prepared next item if it hasn't started yet.
+  Future<void> clearGaplessNext();
+}
+
 /// Keeps subtitle timing through source reloads within a viewing session.
 mixin SubtitleDelayState {
   double subtitleDelaySeconds = 0;

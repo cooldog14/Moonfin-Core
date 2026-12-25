@@ -198,7 +198,8 @@ class MediaKitPlayerBackend extends PlayerBackend
         SubtitleLoadingBackend,
         SecondarySubtitleBackend,
         SecondarySubtitleAppearanceBackend,
-        SavedAudioDelay {
+        SavedAudioDelay,
+        GaplessQueueBackend {
   static const Duration _linuxHwdecFirstFrameTimeout = Duration(
     milliseconds: 1500,
   );
@@ -222,6 +223,10 @@ class MediaKitPlayerBackend extends PlayerBackend
   bool _audioPassthroughApplyInProgress = false;
   bool _audioPassthroughApplyQueued = false;
   bool _isDisposed = false;
+  final _gaplessAdvanceController = StreamController<void>.broadcast();
+  StreamSubscription<Playlist>? _gaplessPlaylistSub;
+  bool _gaplessNextQueued = false;
+  int _lastGaplessPlaylistIndex = 0;
   late final MpvLetterboxCropper _letterboxCropper;
   late final _MediaKitLetterboxHost _letterboxHost;
   StreamSubscription<MpvCropGeometry?>? _letterboxGeometrySub;
@@ -795,6 +800,14 @@ class MediaKitPlayerBackend extends PlayerBackend
       unawaited(_applyPendingSecondarySubtitle());
     });
     _videoParamsSub = _player.stream.videoParams.listen(_onVideoParams);
+    try {
+      _gaplessPlaylistSub = _player.stream.playlist.listen(
+        _onGaplessPlaylistChanged,
+      );
+    } catch (_) {
+      // Test doubles and engines without a playlist stream have nothing to
+      // watch; gapless then stays unavailable.
+    }
     hdrOutput.status.addListener(_refreshSubtitleFontSize);
     _secondaryPositionSub = _player.stream.position.listen((_) {
       if (_secondarySubtitleRequested && supportsSecondarySubtitlePosition) {
@@ -1070,6 +1083,68 @@ class MediaKitPlayerBackend extends PlayerBackend
     () => _play(mediaItem, startPosition: startPosition),
   );
 
+  @override
+  bool get supportsGaplessQueue => _player.platform is NativePlayer;
+
+  @override
+  Stream<void> get gaplessAdvanceStream => _gaplessAdvanceController.stream;
+
+  @override
+  Future<void> enqueueGaplessNext(dynamic mediaItem) async {
+    if (!supportsGaplessQueue || _gaplessNextQueued) return;
+    final payload = mediaItem is Map ? mediaItem : const <String, dynamic>{};
+    final url = payload['url']?.toString() ?? '';
+    if (url.isEmpty) return;
+    final native = _player.platform;
+    if (native is NativePlayer) {
+      await _nativeSetProperty(native, 'gapless-audio', 'yes');
+      await _nativeSetProperty(native, 'prefetch-playlist', 'yes');
+    }
+    _gaplessNextQueued = true;
+    try {
+      // media_kit keeps httpHeaders on the Media and applies them to the file
+      // mpv actually loads, so a Jellyfin/Emby stream with auth headers keeps
+      // them on the preloaded item too.
+      await _player.add(mediaForPayload(url, payload));
+    } catch (_) {
+      _gaplessNextQueued = false;
+      rethrow;
+    }
+  }
+
+  @override
+  Future<void> clearGaplessNext() async {
+    if (!_gaplessNextQueued) return;
+    _gaplessNextQueued = false;
+    if (!supportsGaplessQueue) return;
+    try {
+      final playlist = _player.state.playlist;
+      final removeIndex = playlist.medias.length - 1;
+      // Already playing the queued item: the manager owns that transition.
+      if (removeIndex > playlist.index && removeIndex >= 0) {
+        await _player.remove(removeIndex);
+      }
+    } catch (_) {}
+  }
+
+  void _onGaplessPlaylistChanged(Playlist playlist) {
+    final index = playlist.index;
+    final previous = _lastGaplessPlaylistIndex;
+    if (index == previous) return;
+    _lastGaplessPlaylistIndex = index;
+    if (!_gaplessNextQueued || index != previous + 1 || _isStale) return;
+    final medias = playlist.medias;
+    if (index < 0 || index >= medias.length) return;
+    // mpv has already moved onto the prepared item, so the next track's audio
+    // started without a stop. Tell the manager to move the queue and session
+    // at the same moment.
+    _gaplessNextQueued = false;
+    _currentUrl = medias[index].uri;
+    if (!_gaplessAdvanceController.isClosed) {
+      _gaplessAdvanceController.add(null);
+    }
+  }
+
   Future<void> _play(
     dynamic mediaItem, {
     required Duration startPosition,
@@ -1191,6 +1266,10 @@ class MediaKitPlayerBackend extends PlayerBackend
 
     if (!_ownsPlayback(generation)) return;
 
+    // A fresh open replaces mpv's playlist, so anything queued for the previous
+    // session is gone with it.
+    _gaplessNextQueued = false;
+    _lastGaplessPlaylistIndex = 0;
     final openPaused = !autoPlay || startPosition > Duration.zero;
     if (gateLiveVideo) {
       _liveStartupGate = false;
@@ -2913,6 +2992,8 @@ class MediaKitPlayerBackend extends PlayerBackend
   @override
   Future<void> stop() async {
     ++_playbackGeneration;
+    _gaplessNextQueued = false;
+    _lastGaplessPlaylistIndex = 0;
     _resetSubtitleState();
     _setSelectedExternalSubtitle(null);
     _isStale = true;
@@ -4363,6 +4444,8 @@ class MediaKitPlayerBackend extends PlayerBackend
     _prefs.removeListener(_onPreferencesChanged);
     _ccTracksSub?.cancel();
     _videoParamsSub?.cancel();
+    _gaplessPlaylistSub?.cancel();
+    _gaplessAdvanceController.close();
     _secondaryPositionSub?.cancel();
     _secondaryMetricsTimer?.cancel();
     _textureSizeTimer?.cancel();

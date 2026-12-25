@@ -47,6 +47,8 @@ class EmbyPlaySessionService implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) async {
     final report = PlaybackProgressReport(
       itemId: MediaStreamResolver.extractItemId(mediaItem),
@@ -59,6 +61,8 @@ class EmbyPlaySessionService implements PlayerService {
       subtitleStreamIndex: subtitleStreamIndex,
       volumeLevel: volumeLevel,
       isMuted: isMuted ?? false,
+      nowPlayingQueue: nowPlayingQueue,
+      repeatMode: repeatMode,
     );
     await _client.playbackApi.reportPlaybackProgress(report.toJson());
   }

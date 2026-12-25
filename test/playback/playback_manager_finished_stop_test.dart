@@ -164,6 +164,8 @@ class _TestService extends Fake implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) {
     if (!holdProgress) return Future<void>.value();
     final request = Completer<void>();

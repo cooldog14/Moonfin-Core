@@ -161,6 +161,8 @@ class _TestService extends Fake implements PlayerService {
     int? subtitleStreamIndex,
     int? volumeLevel,
     bool? isMuted,
+    List<String>? nowPlayingQueue,
+    String? repeatMode,
   }) async {}
 
   @override
